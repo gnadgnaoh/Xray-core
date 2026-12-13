@@ -59,6 +59,9 @@ func (s *Server) policy() policy.Session {
 
 // Network implements proxy.Inbound.
 func (s *Server) Network() []net.Network {
+	if s.flowToken() != "" {
+		return []net.Network{net.Network_TCP, net.Network_UDP}
+	}
 	return []net.Network{net.Network_TCP}
 }
 
@@ -72,6 +75,16 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	}
 	if !proxy.IsRAWTransportWithoutSecurity(conn) {
 		inbound.CanSpliceCopy = 3
+	}
+
+	// Flow mode replaces SOCKS/HTTP on this inbound entirely.
+	if s.flowToken() != "" {
+		switch network {
+		case net.Network_TCP:
+			return s.processFlowTCP(ctx, conn, dispatcher)
+		case net.Network_UDP:
+			return s.processFlowUDP(ctx, conn, dispatcher)
+		}
 	}
 
 	switch network {

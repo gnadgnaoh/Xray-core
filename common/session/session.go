@@ -49,6 +49,9 @@ type Inbound struct {
 	User *protocol.MemoryUser
 	// VlessRoute is the user-sent VLESS UUID's 7th<<8 | 8th bytes.
 	VlessRoute net.Port
+	// OwnerUID is the Android UID owning the client socket, as reported by the bpf2socks bridge.
+	OwnerUID    uint32
+	HasOwnerUID bool
 	// Used by splice copy. Conn is actually internet.Connection. May be nil.
 	Conn net.Conn
 	// Used by splice copy. Timer of the inbound buf copier. May be nil.
