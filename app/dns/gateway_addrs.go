@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"fmt"
 	stdnet "net"
 	"regexp"
 	"sort"
@@ -103,10 +104,17 @@ func listIfaceAddrs() ([]ifaceAddr, error) {
 	if err == nil && len(out) > 0 {
 		return out, nil
 	}
-	if fb, ferr := listIfaceAddrsFallback(); ferr == nil && len(fb) > 0 {
+	fb, ferr := listIfaceAddrsFallback()
+	if ferr == nil && len(fb) > 0 {
 		return fb, nil
 	}
-	return out, err
+	switch {
+	case err != nil && ferr != nil:
+		return nil, fmt.Errorf("%w (fallback: %v)", err, ferr)
+	case err != nil:
+		return nil, fmt.Errorf("%w (fallback found no address)", err)
+	}
+	return out, nil
 }
 
 func listGatewayIPs() ([]stdnet.IP, error) {
