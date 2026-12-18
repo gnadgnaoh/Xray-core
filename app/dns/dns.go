@@ -295,6 +295,20 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
 		return ips, 10, nil // Hosts ttl is 10
 	}
 
+	// Built-in host: the device's own addresses, read at query time. A `hosts`
+	// entry of the same name was handled above and wins.
+	if isGatewayHostName(domain) {
+		ips, err := lookupGatewayHost(option)
+		if err != nil {
+			return nil, 0, errors.New("returning nil for domain ", domain).Base(err)
+		}
+		if len(ips) == 0 {
+			return nil, 0, dns.ErrEmptyResponse
+		}
+		errors.LogInfo(s.ctx, "returning ", len(ips), " device IP(s) for domain ", domain, " -> ", ips)
+		return ips, 10, nil // same ttl as hosts
+	}
+
 	if isLocalDNSName(domain) && hasSystemDNSFD() {
 		rawIPs, err := fetchSystemDNSIPs(s.ctx)
 		if err != nil {
