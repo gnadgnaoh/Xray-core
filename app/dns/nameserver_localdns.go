@@ -285,7 +285,7 @@ func (s *SystemDNSNameServer) getServers(ips []net.IP) []*ClassicNameServer {
 
 	if s.lastIPsKey != "" && s.lastIPsKey != ipsKey {
 		for _, old := range s.servers {
-			old.udpServer.RemoveRay()
+			old.udpServer.Close()
 			_ = old.requestsCleanup.Close()
 		}
 		s.servers = make(map[string]*ClassicNameServer, len(ips))
@@ -386,6 +386,6 @@ func (s *SystemDNSNameServer) QueryIP(ctx context.Context, domain string, option
 	if rcodeErr != nil {
 		return nil, 0, rcodeErr
 	}
-	return nil, 0, mergeQueryErrors(domain, errs)
+	return nil, 0, mergeQueryErrors(errs)
 }
 
