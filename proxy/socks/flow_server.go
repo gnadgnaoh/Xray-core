@@ -110,9 +110,6 @@ func (s *Server) processFlowUDP(ctx context.Context, conn stat.Connection, dispa
 			}
 			dest := flowDestination(net.Network_UDP, h.destination)
 			key := flowRayKey{source: h.source, uid: h.uid}
-			if !s.cone {
-				key.destination = h.destination
-			}
 			ray := rays[key]
 			if ray == nil {
 				if len(rays) >= flowMaxUDPRays {
