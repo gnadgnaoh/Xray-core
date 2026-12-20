@@ -8,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/localdns"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 )
 
 type testCounter struct {
@@ -77,10 +79,6 @@ type testDispatcher struct {
 	readBytes    int32
 }
 
-func (d *testDispatcher) Type() interface{} {
-	return routing.DispatcherType()
-}
-
 func (d *testDispatcher) Start() error {
 	return nil
 }
@@ -89,11 +87,11 @@ func (d *testDispatcher) Close() error {
 	return nil
 }
 
-func (d *testDispatcher) Dispatch(context.Context, xnet.Destination) (*transport.Link, error) {
+func (d *testDispatcher) Dispatch(context.Context, xnet.Destination) (*buf.Link, error) {
 	return nil, nil
 }
 
-func (d *testDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
+func (d *testDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *buf.Link) error {
 	mb, err := link.Reader.ReadMultiBuffer()
 	if err != nil {
 		return err
@@ -127,7 +125,7 @@ type closingDispatcher struct {
 	closed int32
 }
 
-func (d *closingDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+func (d *closingDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *buf.Link) error {
 	common.Close(link.Writer)
 	d.closed = atomic.LoadInt32(&d.conn.closed)
 	return nil
@@ -177,5 +175,57 @@ func TestHandlerCountsTunConnectionTraffic(t *testing.T) {
 	}
 	if got := conn.writer.String(); got != "downlink" {
 		t.Fatalf("connection write mismatch: got %q, want %q", got, "downlink")
+	}
+}
+
+// a dispatcher that only returns when its context ends
+type blockingDispatcher struct {
+	testDispatcher
+	entered chan struct{}
+}
+
+func (d *blockingDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *buf.Link) error {
+	close(d.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Closing the handler must end a dispatch that is not reading its connection: the handler's context
+// is detached from the instance's, so Close is what cancels it
+func TestHandlerCloseCancelsDispatches(t *testing.T) {
+	dispatcher := &blockingDispatcher{entered: make(chan struct{})}
+	handler := &Handler{config: &Config{}, dispatcher: dispatcher}
+	handler.ctx, handler.cancel = context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		handler.HandleConnection(newTestConn(nil), xnet.TCPDestination(xnet.LocalHostIP, 443))
+		close(done)
+	}()
+	<-dispatcher.entered
+	if err := handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatch still running after Close")
+	}
+}
+
+func TestInitRetainsDNSDependenciesForStartup(t *testing.T) {
+	instance := runtime.NewInstance(t.Context())
+	t.Cleanup(func() { _ = instance.Close() })
+	instance.Policy = new(policy.Instance)
+	client := localdns.New()
+	instance.DNS = client
+
+	ctx := proxyman.ContextWithHandler(instance.Ctx, new(proxyman.AlwaysOnInboundHandler))
+	handler, err := New(ctx, new(Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(handler.cancel)
+	if got := runtime.MustFromContext(handler.ctx).DNS; got != client {
+		t.Fatalf("startup DNS client = %v, want %v", got, client)
 	}
 }

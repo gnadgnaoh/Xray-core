@@ -15,8 +15,8 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	dns_feature "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
+	dns_feature "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"golang.org/x/sync/singleflight"
 )
 

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	feature_dns "github.com/xtls/xray-core/features/dns"
+	feature_dns "github.com/xtls/xray-core/app/dns/types"
 )
 
 func TestParseSystemDNSList(t *testing.T) {

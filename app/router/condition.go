@@ -10,12 +10,11 @@ import (
 	"strconv"
 	"strings"
 
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/routing/dns"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 type Condition interface {
@@ -363,25 +362,19 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 		return false
 	}
 
+	if resolved, ok := ctx.(*ResolvableContext); ok {
+		ctx = resolved.Context
+	}
 	var dstIP string
-	var dstPort uint16 = 0
-
-	// do not use resolved IP because Android process lookup needs original dst ip
-	resolvableContext, ok := ctx.(*dns.ResolvableContext)
-	if ok && len(resolvableContext.Context.GetTargetIPs()) > 0 {
-		dstIP = resolvableContext.Context.GetTargetIPs()[0].String()
-		dstPort = uint16(resolvableContext.Context.GetTargetPort())
-	} else if len(ctx.GetTargetIPs()) > 0 {
-		dstIP = ctx.GetTargetIPs()[0].String()
-		dstPort = uint16(ctx.GetTargetPort())
+	var dstPort uint16
+	if s, ok := ctx.(*routing_session.Context); ok && s.Outbound != nil {
+		// request from dispatcher should always carry OriginalTarget
+		dst := s.Outbound.OriginalTarget
+		if dst.Address != nil && dst.Address.Family().IsIP() {
+			dstIP, dstPort = dst.Address.IP().String(), uint16(dst.Port)
+		}
 	}
-
-	// sniffing may have replaced the target with a domain: the original destination is what the socket has
-	if ip, port, ok := originalTargetOf(ctx); ok {
-		dstIP, dstPort = ip, port
-	}
-
-	pid, name, absPath, err := net.FindProcess(network, srcIP, uint16(srcPort), dstIP, uint16(dstPort))
+	pid, name, absPath, err := net.FindProcess(network, srcIP, srcPort, dstIP, dstPort)
 	if err != nil {
 		if err != net.ErrNotLocal {
 			errors.LogError(context.Background(), "Unables to find local process name: ", err)
@@ -410,7 +403,7 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 // reportedOwnerOf returns the owner UID the inbound attached to the connection, if any. Forwarded
 // traffic carries ^uint32(0), which no rule names.
 func reportedOwnerOf(ctx routing.Context) (uint32, bool) {
-	if rc, ok := ctx.(*dns.ResolvableContext); ok {
+	if rc, ok := ctx.(*ResolvableContext); ok {
 		ctx = rc.Context
 	}
 	sc, ok := ctx.(*routing_session.Context)
@@ -418,23 +411,6 @@ func reportedOwnerOf(ctx routing.Context) (uint32, bool) {
 		return 0, false
 	}
 	return sc.Inbound.OwnerUID, true
-}
-
-// originalTargetOf returns the destination IP and port the connection was dispatched with, before
-// sniffing or any rewrite replaced the target by a domain.
-func originalTargetOf(ctx routing.Context) (string, uint16, bool) {
-	if rc, ok := ctx.(*dns.ResolvableContext); ok {
-		ctx = rc.Context
-	}
-	sc, ok := ctx.(*routing_session.Context)
-	if !ok || sc.Outbound == nil {
-		return "", 0, false
-	}
-	t := sc.Outbound.OriginalTarget
-	if !t.IsValid() || !t.Address.Family().IsIP() {
-		return "", 0, false
-	}
-	return t.Address.IP().String(), uint16(t.Port), true
 }
 
 // LocalOSMatcher matches the operating system Xray itself is running on. That never

@@ -6,14 +6,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // Server is the interface for Name Server.
@@ -80,22 +79,44 @@ func (c *Client) dedicatedTo(p dns.Purpose) bool {
 	return p != dns.PurposeAny && c.purposes&p != 0 && !c.hasDomains
 }
 
-// NewServer creates a name server object according to the network destination url.
-func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dispatcher, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) (Server, error) {
-	if address := dest.Address; address.Family().IsDomain() {
-		if (dest.Network == net.Network_Unknown || dest.Network == net.Network_UDP) && isLocalDNSName(address.Domain()) && hasSystemDNSFD() {
+func nameServerURL(dest net.Destination) (*url.URL, error) {
+	if dest.Address.Family().IsDomain() {
+		return url.Parse(dest.Address.Domain())
+	}
+	return nil, nil
+}
+
+func isLocalNameServerURL(u *url.URL) bool {
+	return u != nil && strings.EqualFold(u.String(), "localhost")
+}
+
+// NewServer creates a name server for the destination.
+func NewServer(dest net.Destination, dispatcher routing.Dispatcher, fakeDNS dns.FakeDNSEngine, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) (Server, error) {
+	u, err := nameServerURL(dest)
+	if err != nil {
+		return nil, err
+	}
+	return newServer(dest, u, dispatcher, fakeDNS, disableCache, serveStale, serveExpiredTTL, clientIP)
+}
+
+// newServer creates a name server for the destination.
+func newServer(dest net.Destination, u *url.URL, dispatcher routing.Dispatcher, fakeDNS dns.FakeDNSEngine, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) (Server, error) {
+	if u != nil {
+		if (dest.Network == net.Network_Unknown || dest.Network == net.Network_UDP) && dest.Address.Family().IsDomain() && isLocalDNSName(dest.Address.Domain()) && hasSystemDNSFD() {
 			return NewSystemDNSNameServer(dest.Port, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 		}
-		u, err := url.Parse(address.Domain())
-		if err != nil {
-			return nil, err
-		}
 		switch {
-		case strings.EqualFold(u.String(), "localhost"):
+		case isLocalNameServerURL(u):
 			return NewLocalNameServer(), nil
 		case strings.EqualFold(u.Scheme, "https"): // DNS-over-HTTPS Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
+			}
 			return NewDoHNameServer(u, dispatcher, false, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 		case strings.EqualFold(u.Scheme, "h2c"): // DNS-over-HTTPS h2c Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
+			}
 			return NewDoHNameServer(u, dispatcher, true, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 		case strings.EqualFold(u.Scheme, "https+local"): // DNS-over-HTTPS Local mode
 			return NewDoHNameServer(u, nil, false, disableCache, serveStale, serveExpiredTTL, clientIP), nil
@@ -104,24 +125,33 @@ func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dis
 		case strings.EqualFold(u.Scheme, "quic+local"): // DNS-over-QUIC Local mode
 			return NewQUICNameServer(u, disableCache, serveStale, serveExpiredTTL, clientIP)
 		case strings.EqualFold(u.Scheme, "tcp"): // DNS-over-TCP Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
+			}
 			return NewTCPNameServer(u, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
 		case strings.EqualFold(u.Scheme, "tcp+local"): // DNS-over-TCP Local mode
 			return NewTCPLocalNameServer(u, disableCache, serveStale, serveExpiredTTL, clientIP)
-		case strings.EqualFold(u.String(), "fakedns"):
-			var fd dns.FakeDNSEngine
-			err = core.RequireFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				fd = fdns
-			})
-			if err != nil {
-				return nil, err
+		case strings.EqualFold(u.Scheme, "udp"): // UDP DNS Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
 			}
-			return NewFakeDNSServer(fd), nil
+			return NewUDPNameServer(u, dispatcher, false, disableCache, serveStale, serveExpiredTTL, clientIP)
+		case strings.EqualFold(u.Scheme, "udp+local"): // UDP DNS Local mode
+			return NewUDPNameServer(u, dispatcher, true, disableCache, serveStale, serveExpiredTTL, clientIP)
+		case strings.EqualFold(u.String(), "fakedns"):
+			if fakeDNS == nil {
+				return nil, errors.New("fakedns nameserver requires a FakeDNS engine")
+			}
+			return NewFakeDNSServer(fakeDNS), nil
 		}
 	}
 	if dest.Network == net.Network_Unknown {
 		dest.Network = net.Network_UDP
 	}
 	if dest.Network == net.Network_UDP { // UDP classic DNS mode
+		if dispatcher == nil {
+			return nil, errors.New("remote DNS server requires a dispatcher")
+		}
 		return NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 	}
 	return nil, errors.New("No available name server could be created from ", dest)
@@ -130,6 +160,8 @@ func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dis
 // NewClient creates a DNS client managing a name server with client IP, domain rules and expected IPs.
 func NewClient(
 	ctx context.Context,
+	dispatcher routing.Dispatcher,
+	fakeDNS dns.FakeDNSEngine,
 	ns *NameServer,
 	clientIP net.IP,
 	disableCache bool, serveStale bool, serveExpiredTTL uint32,
@@ -137,77 +169,78 @@ func NewClient(
 	ipOption dns.IPOption,
 	updateRules func(bool),
 ) (*Client, error) {
+	dest := ns.Address.AsDestination()
+	u, err := nameServerURL(dest)
+	if err != nil {
+		return nil, errors.New("failed to create nameserver").Base(err)
+	}
+	updateRules(isLocalNameServerURL(u))
+
 	client := &Client{id: ns.Id}
-	err := core.RequireFeatures(ctx, func(dispatcher routing.Dispatcher) error {
-		// Create a new server for each client for now
-		server, err := NewServer(ctx, ns.Address.AsDestination(), dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
+	// Create a new server for each client for now
+	server, err := newServer(dest, u, dispatcher, fakeDNS, disableCache, serveStale, serveExpiredTTL, clientIP)
+	if err != nil {
+		return nil, errors.New("failed to create nameserver").Base(err)
+	}
+
+	// Establish expected IPs
+	var expectedMatcher geodata.IPMatcher
+	if len(ns.ExpectedIp) > 0 {
+		expectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.ExpectedIp)
 		if err != nil {
-			return errors.New("failed to create nameserver").Base(err)
+			return nil, errors.New("failed to create expected ip matcher").Base(err)
 		}
+	}
 
-		purposes, err := buildPurposes(ns.Purpose)
+	purposes, err := buildPurposes(ns.Purpose)
+	if err != nil {
+		return nil, err
+	}
+	// A FakeIP is not a dialable address, so FakeDNS must never serve outbound lookups.
+	if _, isFake := server.(*FakeDNSServer); isFake && purposes&dns.PurposeOutbound != 0 {
+		return nil, errors.New("fakedns cannot serve the outbound purpose")
+	}
+
+	// Establish unexpected IPs
+	var unexpectedMatcher geodata.IPMatcher
+	if len(ns.UnexpectedIp) > 0 {
+		unexpectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.UnexpectedIp)
 		if err != nil {
-			return err
+			return nil, errors.New("failed to create unexpected ip matcher").Base(err)
 		}
-		// A FakeIP is not a dialable address, so FakeDNS must never serve outbound lookups.
-		if _, isFake := server.(*FakeDNSServer); isFake && purposes&dns.PurposeOutbound != 0 {
-			return errors.New("fakedns cannot serve the outbound purpose")
+	}
+
+	if len(clientIP) > 0 {
+		switch ns.Address.Address.GetAddress().(type) {
+		case *net.IPOrDomain_Domain:
+			errors.LogInfo(ctx, "DNS: client ", ns.Address.Address.GetDomain(), " uses clientIP ", clientIP.String())
+		case *net.IPOrDomain_Ip:
+			errors.LogInfo(ctx, "DNS: client ", net.IP(ns.Address.Address.GetIp()), " uses clientIP ", clientIP.String())
 		}
+	}
 
-		_, isLocalDNS := server.(*LocalNameServer)
-		updateRules(isLocalDNS)
+	timeoutMs := 4000 * time.Millisecond
+	if ns.TimeoutMs > 0 {
+		timeoutMs = time.Duration(ns.TimeoutMs) * time.Millisecond
+	}
 
-		// Establish expected IPs
-		var expectedMatcher geodata.IPMatcher
-		if len(ns.ExpectedIp) > 0 {
-			expectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.ExpectedIp)
-			if err != nil {
-				return errors.New("failed to create expected ip matcher").Base(err)
-			}
-		}
+	checkSystem := ns.QueryStrategy == QueryStrategy_USE_SYS
 
-		// Establish unexpected IPs
-		var unexpectedMatcher geodata.IPMatcher
-		if len(ns.UnexpectedIp) > 0 {
-			unexpectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.UnexpectedIp)
-			if err != nil {
-				return errors.New("failed to create unexpected ip matcher").Base(err)
-			}
-		}
-
-		if len(clientIP) > 0 {
-			switch ns.Address.Address.GetAddress().(type) {
-			case *net.IPOrDomain_Domain:
-				errors.LogInfo(ctx, "DNS: client ", ns.Address.Address.GetDomain(), " uses clientIP ", clientIP.String())
-			case *net.IPOrDomain_Ip:
-				errors.LogInfo(ctx, "DNS: client ", net.IP(ns.Address.Address.GetIp()), " uses clientIP ", clientIP.String())
-			}
-		}
-
-		timeoutMs := 4000 * time.Millisecond
-		if ns.TimeoutMs > 0 {
-			timeoutMs = time.Duration(ns.TimeoutMs) * time.Millisecond
-		}
-
-		checkSystem := ns.QueryStrategy == QueryStrategy_USE_SYS
-
-		client.server = server
-		client.skipFallback = ns.SkipFallback
-		client.expectedIPs = expectedMatcher
-		client.unexpectedIPs = unexpectedMatcher
-		client.actPrior = ns.ActPrior
-		client.actUnprior = ns.ActUnprior
-		client.tag = tag
-		client.timeoutMs = timeoutMs
-		client.finalQuery = ns.FinalQuery
-		client.ipOption = &ipOption
-		client.checkSystem = checkSystem
-		client.policyID = ns.PolicyID
-		client.purposes = purposes
-		client.hasDomains = len(ns.Domain) > 0
-		return nil
-	})
-	return client, err
+	client.server = server
+	client.skipFallback = ns.SkipFallback
+	client.expectedIPs = expectedMatcher
+	client.unexpectedIPs = unexpectedMatcher
+	client.actPrior = ns.ActPrior
+	client.actUnprior = ns.ActUnprior
+	client.tag = tag
+	client.timeoutMs = timeoutMs
+	client.finalQuery = ns.FinalQuery
+	client.ipOption = &ipOption
+	client.checkSystem = checkSystem
+	client.policyID = ns.PolicyID
+	client.purposes = purposes
+	client.hasDomains = len(ns.Domain) > 0
+	return client, nil
 }
 
 // Name returns the server name the client manages.

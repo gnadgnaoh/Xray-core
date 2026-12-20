@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/geodata"
-	feature_dns "github.com/xtls/xray-core/features/dns"
+	feature_dns "github.com/xtls/xray-core/app/dns/types"
 )
 
 // useGatewayAddrs replaces the device address source with a function that is read on every lookup.

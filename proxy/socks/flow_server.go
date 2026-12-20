@@ -11,10 +11,8 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/udp"
 )
 
 const flowMaxUDPRays = 1024
@@ -59,7 +57,7 @@ func (s *Server) processFlowTCP(ctx context.Context, conn stat.Connection, dispa
 		Status: log.AccessAccepted,
 		Reason: "",
 	})
-	if err := dispatcher.DispatchLink(ctx, dest, &transport.Link{
+	if err := dispatcher.DispatchLink(ctx, dest, &buf.Link{
 		Reader: buf.NewReader(conn),
 		Writer: buf.NewWriter(conn),
 	}); err != nil {
@@ -77,7 +75,7 @@ type flowRayKey struct {
 
 type flowRay struct {
 	ctx    context.Context
-	server *udp.Dispatcher
+	server *routing.UDPDispatcher
 	dest   net.Destination
 }
 
@@ -86,7 +84,7 @@ func (s *Server) processFlowUDP(ctx context.Context, conn stat.Connection, dispa
 	rays := make(map[flowRayKey]*flowRay)
 	dropRays := func() {
 		for key, ray := range rays {
-			ray.server.RemoveRay()
+			ray.server.Close()
 			delete(rays, key)
 		}
 	}
@@ -132,7 +130,7 @@ func (s *Server) processFlowUDP(ctx context.Context, conn stat.Connection, dispa
 					content.SniffingRequest = parent.SniffingRequest
 				}
 				ray = &flowRay{ctx: session.ContextWithContent(rayCtx, content), dest: dest}
-				ray.server = udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
+				ray.server = routing.NewUDPDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
 					defer packet.Payload.Release()
 					peer := first
 					if u := packet.Payload.UDP; u != nil && u.Address.Family().IsIP() {

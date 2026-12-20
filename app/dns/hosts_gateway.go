@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	"github.com/xtls/xray-core/common/net"
-	dns_feature "github.com/xtls/xray-core/features/dns"
+	dns_feature "github.com/xtls/xray-core/app/dns/types"
 )
 
 var gatewayAddrs = newGatewayAddrCache()
