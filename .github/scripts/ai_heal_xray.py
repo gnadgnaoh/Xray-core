@@ -182,17 +182,17 @@ def extract_json_object(text):
 def rank_discovered_models(ids, tried):
     clean = [i.split("/", 1)[1] if i.startswith("models/") else i for i in ids]
     skip = re.compile(
-        r"embed|image|tts|audio|live|vision|robotics|learnlm|gemma|aqa|imagen|veo|lite|nano|computer|argon"
+        r"embed|image|tts|audio|live|vision|robotics|learnlm|gemma|aqa|imagen|veo|lite|nano|computer|argon|neon|carbon|2\.5"
     )
     tried_set = set(tried or ())
     ok = [i for i in clean if re.match(r"(gemini|claude)", i) and not skip.search(i) and i not in tried_set]
 
     def rank(i):
-        # Prefer GA stable models (2.5-flash, 2.5-pro, flash-latest) ahead of overloaded preview/4.x clusters.
-        is_ga_preferred = i in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-flash-latest")
+        # Prefer Gemini 4 free-tier models (helium/hydrogen), then gemini-3.8-flash; skip deprecated 2.5 (404) & paid neon/carbon (429).
+        priority = {"gemini-helium": 0, "gemini-4-helium": 1, "gemini-4-hydrogen": 2, "gemini-3.8-flash": 3}
         is_preview = ("preview" in i or "exp" in i)
         nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", i)[:2]] or [0]
-        return (not is_ga_preferred, is_preview, not re.search(r"flash|pro", i), -nums[0], i)
+        return (priority.get(i, 10), is_preview, not re.search(r"helium|hydrogen|flash", i), -nums[0], i)
 
     return sorted(ok, key=rank)[:2]
 
