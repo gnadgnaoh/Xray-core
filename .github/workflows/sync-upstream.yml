@@ -1,8 +1,7 @@
 name: Auto-sync upstream (XTLS/Xray-core)
 
+# Scheduled via Cloudflare Worker (gh-dispatch) using workflow_dispatch.
 on:
-  schedule:
-    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
