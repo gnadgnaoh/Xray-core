@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Autonomous AI fixer for gnadgnaoh/Xray-core upstream syncs.
 
-Uses the same OpenAI-compatible chat/completions secrets as morphe-patches-private:
+Uses hunk-by-hunk conflict resolution per file to stay fast and avoid HTTP timeouts,
+then runs targeted Go compile/test fix rounds if needed.
+
+Secrets (OpenAI-compatible chat/completions):
   AI_API_KEY, AI_API_URL, AI_MODEL (comma-separated fallback models supported).
 
 Exit codes:
@@ -21,13 +24,17 @@ from pathlib import Path
 
 ROOT = Path.cwd().resolve()
 MAX_ROUNDS = int(os.environ.get("AI_MAX_ROUNDS", "3"))
-TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "120"))
+TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "180"))
 EFFORT = os.environ.get("AI_REASONING_EFFORT", "medium").strip()
 
 TEST_PKGS = ["./app/dns/...", "./app/router/...", "./app/observatory/...", "./proxy/socks/..."]
 
-SYSTEM_PROMPT = """You are a senior Go engineer maintaining the gnadgnaoh/Xray-core fork (branch huskydg/xhuskydg),
-which merges upstream XTLS/Xray-core:main on top of 9 custom Husky patches:
+HUNK_RE = re.compile(
+    r"^<{7}[^\n]*\n(.*?)^={7}\n(.*?)^>{7}[^\n]*\n?",
+    flags=re.MULTILINE | re.DOTALL,
+)
+
+HUSKY_CONTEXT = """Preserve all 9 custom Husky patches on top of upstream XTLS/Xray-core:
 1. Allow VLESS and Trojan without transport security (infra/conf/xray.go).
 2. Android UID process finder / original-target matching (app/router/condition.go, common/net/find_*.go).
 3. DNS lookup routing by Purpose (PurposeOutbound, PurposeRouting, PurposeHijack).
@@ -36,13 +43,22 @@ which merges upstream XTLS/Xray-core:main on top of 9 custom Husky patches:
 6. bpf2socks flow metadata SOCKS server (proxy/socks/flow*.go).
 7. Dynamic `gateway.local` device addresses (app/dns/gateway_addrs*.go, app/dns/hosts_gateway.go).
 8. `UDPDispatcher.Reset()` method on app/routing/udp.go.
-9. Compatibility with upstream package moves (app/dns/types, app/routing, app/router/session, buf.Link) and removed s.cone.
+9. Compatibility with upstream package moves (app/dns/types, app/routing, app/router/session, buf.Link) and removed s.cone."""
 
-Preserve ALL Husky features while cleanly adapting to upstream XTLS/Xray-core APIs.
-Return ONLY valid JSON:
-{"summary": "short summary", "cannot_fix": false, "edits": [{"path": "relative/path.go", "content": "full updated file content"}]}
-Do not return partial diffs; provide the complete file content for each edited file.
-Never edit files inside .github/. If the issue cannot be safely fixed, set cannot_fix=true."""
+SYSTEM_HUNK = (
+    "You are a senior Go engineer maintaining gnadgnaoh/Xray-core (branch huskydg/xhuskydg).\n"
+    + HUSKY_CONTEXT
+    + "\nReturn ONLY valid JSON: "
+    '{"summary": "short summary", "cannot_fix": false, "resolutions": [{"index": 0, "replacement": "..."}]}'
+)
+
+SYSTEM_FIX = (
+    "You are a senior Go engineer maintaining gnadgnaoh/Xray-core (branch huskydg/xhuskydg).\n"
+    + HUSKY_CONTEXT
+    + "\nReturn ONLY valid JSON: "
+    '{"summary": "short summary", "cannot_fix": false, "edits": [{"path": "relative/path.go", "content": "full updated file content"}]}\n'
+    "Never edit files inside .github/. If unsafe, set cannot_fix=true."
+)
 
 
 def run(cmd):
@@ -73,10 +89,10 @@ def extract_error_files(err_text):
         p = m.group(1).lstrip("./")
         if (ROOT / p).is_file() and p not in paths:
             paths.append(p)
-    return paths[:8]
+    return paths[:4]
 
 
-def call_ai(prompt, url, key, models):
+def call_ai(system_prompt, user_prompt, url, key, models):
     dropped = set()
     last_err = None
     for model in models:
@@ -84,8 +100,8 @@ def call_ai(prompt, url, key, models):
             payload = {
                 "model": model,
                 "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
                 ],
                 "response_format": {"type": "json_object"},
             }
@@ -100,8 +116,7 @@ def call_ai(prompt, url, key, models):
             try:
                 with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                     data = json.load(resp)
-                text = data["choices"][0]["message"]["content"]
-                return json.loads(text)
+                return json.loads(data["choices"][0]["message"]["content"])
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace")[:300]
                 last_err = f"{model}: HTTP {e.code} {body}"
@@ -128,6 +143,51 @@ def safe_write(rel_path, content):
     return True
 
 
+def resolve_file_hunks(rel_path, url, key, models):
+    fp = ROOT / rel_path
+    if not fp.is_file():
+        return None
+    text = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    matches = list(HUNK_RE.finditer(text))
+    if not matches:
+        run(["git", "add", rel_path])
+        return "No conflict markers"
+    hunks = []
+    for i, m in enumerate(matches):
+        before = text[:m.start()].splitlines()[-15:]
+        after = text[m.end():].splitlines()[:15]
+        hunks.append(
+            f"### Hunk {i}\nBefore:\n```\n" + "\n".join(before) + "\n```\n"
+            f"HEAD:\n```\n{m.group(1)}```\nUPSTREAM:\n```\n{m.group(2)}```\n"
+            f"After:\n```\n" + "\n".join(after) + "\n```\n"
+        )
+    repl_map = {}
+    for start in range(0, len(hunks), 5):
+        prompt = f"File: `{rel_path}`\n\n" + "\n".join(hunks[start:start + 5])
+        res = call_ai(SYSTEM_HUNK, prompt, url, key, models)
+        if res.get("cannot_fix"):
+            raise RuntimeError(f"AI cannot_fix on {rel_path}: {res.get('summary', '')}")
+        for item in res.get("resolutions") or []:
+            idx, rep = item.get("index"), item.get("replacement")
+            if isinstance(idx, int) and isinstance(rep, str):
+                repl_map[idx] = rep
+    parts, cursor = [], 0
+    for i, m in enumerate(matches):
+        parts.append(text[cursor:m.start()])
+        if i not in repl_map:
+            raise RuntimeError(f"Missing hunk {i} resolution in {rel_path}")
+        rep = repl_map[i].replace("\r\n", "\n")
+        if rep and not rep.endswith("\n"):
+            rep += "\n"
+        parts.append(rep)
+        cursor = m.end()
+    parts.append(text[cursor:])
+    if not safe_write(rel_path, "".join(parts)):
+        raise RuntimeError(f"Refused unsafe write: {rel_path}")
+    run(["git", "add", rel_path])
+    return f"Resolved {len(matches)} hunk(s)"
+
+
 def main():
     key = os.environ.get("AI_API_KEY", "").strip()
     url = os.environ.get("AI_API_URL", "").strip()
@@ -137,62 +197,48 @@ def main():
         return 2
     models = [m.strip() for m in model_raw.split(",") if m.strip()]
 
+    for rel in conflict_files():
+        print(f"AI resolving hunks in {rel}...")
+        try:
+            print("  ->", resolve_file_hunks(rel, url, key, models))
+        except Exception as e:
+            print(f"AI hunk resolution failed for {rel}: {e}")
+            return 1
+
     for rnd in range(1, MAX_ROUNDS + 1):
-        conflicts = conflict_files()
         ok, err_text = verify()
-        if ok and not conflicts:
+        if ok and not conflict_files():
             print(f"Verification passed on round {rnd}.")
             return 0
-
-        targets = list(dict.fromkeys(conflicts + extract_error_files(err_text)))[:6]
+        targets = extract_error_files(err_text)
         if not targets:
-            print("No editable target files found for errors:\n" + err_text[:2000])
+            print("No editable target files found:\n" + err_text[:2000])
             return 1
-
-        blobs = []
-        for p in targets:
+        for p in targets[:2]:
             fp = ROOT / p
-            if fp.is_file():
-                txt = fp.read_text(encoding="utf-8", errors="replace")
-                if len(txt) <= 45000:
-                    blobs.append(f"=== FILE: {p} ===\n{txt}\n")
-
-        prompt = (
-            f"Round {rnd}/{MAX_ROUNDS}.\n"
-            f"Conflicted files: {conflicts}\n\n"
-            f"Verification output:\n{err_text}\n\n"
-            "Files:\n" + "\n".join(blobs)
-        )
-        print(f"AI heal round {rnd}/{MAX_ROUNDS}: targets={targets}")
-        try:
-            res = call_ai(prompt, url, key, models)
-        except Exception as e:
-            print(f"AI call failed: {e}")
-            return 1
-
-        if res.get("cannot_fix"):
-            print("AI reported cannot_fix:", res.get("summary", ""))
-            return 1
-
-        edits = res.get("edits") or []
-        if not edits:
-            print("AI returned no edits:", res.get("summary", ""))
-            return 1
-
-        applied = []
-        for ed in edits:
-            p = ed.get("path", "")
-            c = ed.get("content")
-            if p and isinstance(c, str) and safe_write(p, c):
-                run(["git", "add", p])
-                applied.append(p)
-        print(f"Applied {len(applied)} edit(s): {applied} ({res.get('summary', '')})")
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            if len(txt) > 55000:
+                continue
+            prompt = f"Round {rnd}/{MAX_ROUNDS}.\nErrors:\n{err_text}\n\n=== FILE: {p} ===\n{txt}\n"
+            print(f"AI error-fix round {rnd}/{MAX_ROUNDS}: {p}")
+            try:
+                res = call_ai(SYSTEM_FIX, prompt, url, key, models)
+            except Exception as e:
+                print(f"AI call failed: {e}")
+                return 1
+            if res.get("cannot_fix"):
+                print("AI reported cannot_fix:", res.get("summary", ""))
+                return 1
+            for ed in res.get("edits") or []:
+                ep, ec = ed.get("path", ""), ed.get("content")
+                if ep and isinstance(ec, str) and safe_write(ep, ec):
+                    run(["git", "add", ep])
 
     ok, err_text = verify()
     if ok and not conflict_files():
         print("Verification passed after final AI round.")
         return 0
-    print("Verification still failing after AI rounds:\n" + err_text[:3000])
+    print("Verification still failing:\n" + err_text[:3000])
     return 1
 
 
