@@ -82,19 +82,23 @@ jobs:
               git merge --abort 2>/dev/null || true
               git reset --hard HEAD
               git clean -fd
-              issue_title="Upstream sync failed: XTLS/Xray-core (${up_short})"
-              reason="AI fixer unavailable or could not produce a passing build."
-              [ "$ai_rc" -eq 2 ] && reason="AI secrets (AI_API_KEY / AI_API_URL / AI_MODEL) are not configured on this repository."
-              body=$(printf 'Auto-sync from `XTLS/Xray-core:main` (`%s`, %s commit(s)) failed verification and aborted safely without modifying `%s`.\n\n**Reason:** %s\n\n### New upstream commits\n```\n%s\n```\n\n### Run\n%s/%s/actions/runs/%s\n' \
-                "$up_short" "$ahead" "$TARGET_BRANCH" "$reason" "$commits" \
-                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
-              existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
-                --jq '.[] | select(.title | startswith("Upstream sync failed:")) | .number' | head -n 1 || true)
-              if [ -n "$existing" ]; then
-                gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$issue_title"
-                gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+              if [ "${{ inputs.dry_run }}" != "true" ]; then
+                issue_title="Upstream sync failed: XTLS/Xray-core (${up_short})"
+                reason="AI fixer unavailable or could not produce a passing build."
+                [ "$ai_rc" -eq 2 ] && reason="AI secrets (AI_API_KEY / AI_API_URL / AI_MODEL) are not configured on this repository."
+                body=$(printf 'Auto-sync from `XTLS/Xray-core:main` (`%s`, %s commit(s)) failed verification and aborted safely without modifying `%s`.\n\n**Reason:** %s\n\n### New upstream commits\n```\n%s\n```\n\n### Run\n%s/%s/actions/runs/%s\n' \
+                  "$up_short" "$ahead" "$TARGET_BRANCH" "$reason" "$commits" \
+                  "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+                existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
+                  --jq '.[] | select(.title | startswith("Upstream sync failed:")) | .number' | head -n 1 || true)
+                if [ -n "$existing" ]; then
+                  gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$issue_title"
+                  gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+                else
+                  gh issue create --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body "$body"
+                fi
               else
-                gh issue create --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body "$body"
+                echo "Dry run: skipped opening/updating failure Issue."
               fi
               exit 0
             fi
