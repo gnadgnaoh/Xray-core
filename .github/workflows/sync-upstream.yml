@@ -1,0 +1,123 @@
+name: Auto-sync upstream (XTLS/Xray-core)
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify merge and tests without pushing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync, test & AI-heal
+    if: github.repository != 'XTLS/Xray-core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_URL: https://github.com/XTLS/Xray-core.git
+      TARGET_BRANCH: huskydg/xhuskydg
+      AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      AI_API_URL: ${{ vars.AI_API_URL || secrets.AI_API_URL }}
+      AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL }}
+    steps:
+      - name: Checkout huskydg/xhuskydg
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: huskydg/xhuskydg
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+
+      - name: Merge upstream, verify build/tests, AI-heal if needed
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --no-tags "$UPSTREAM_URL" main:refs/remotes/upstream/main
+          ahead=$(git rev-list --count HEAD..upstream/main)
+          if [ "$ahead" -eq 0 ]; then
+            echo "Already up to date with XTLS/Xray-core:main"
+            exit 0
+          fi
+
+          up_short=$(git rev-parse --short upstream/main)
+          commits=$(git log --oneline --no-merges HEAD..upstream/main | head -n 30)
+          echo "Found ${ahead} new commit(s) on XTLS/Xray-core:main (HEAD=${up_short})."
+
+          git merge --no-commit --no-ff upstream/main || true
+
+          check_all() {
+            ! git grep -q -E '^(<<<<<<<|=======|>>>>>>>)' -- '*.go' \
+              && go build -o /tmp/xray-sync-test ./main \
+              && go test ./app/dns/... ./app/router/... ./app/observatory/... ./proxy/socks/...
+          }
+
+          if ! check_all > /tmp/sync-verify.log 2>&1; then
+            echo "Merge conflict or build/test failure; trying AI heal..."
+            tail -n 60 /tmp/sync-verify.log || true
+            set +e
+            python3 .github/scripts/ai_heal_xray.py > /tmp/ai-heal.log 2>&1
+            ai_rc=$?
+            set -e
+            cat /tmp/ai-heal.log || true
+            if [ "$ai_rc" -ne 0 ] || ! check_all >> /tmp/ai-heal.log 2>&1; then
+              git merge --abort 2>/dev/null || true
+              git reset --hard HEAD
+              git clean -fd
+              issue_title="Upstream sync failed: XTLS/Xray-core (${up_short})"
+              reason="AI fixer unavailable or could not produce a passing build."
+              [ "$ai_rc" -eq 2 ] && reason="AI secrets (AI_API_KEY / AI_API_URL / AI_MODEL) are not configured on this repository."
+              body=$(printf 'Auto-sync from `XTLS/Xray-core:main` (`%s`, %s commit(s)) failed verification and aborted safely without modifying `%s`.\n\n**Reason:** %s\n\n### New upstream commits\n```\n%s\n```\n\n### Run\n%s/%s/actions/runs/%s\n' \
+                "$up_short" "$ahead" "$TARGET_BRANCH" "$reason" "$commits" \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+              existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
+                --jq '.[] | select(.title | startswith("Upstream sync failed:")) | .number' | head -n 1 || true)
+              if [ -n "$existing" ]; then
+                gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$issue_title"
+                gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+              else
+                gh issue create --repo "$GITHUB_REPOSITORY" --title "$issue_title" --body "$body"
+              fi
+              exit 0
+            fi
+          fi
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "Dry run succeeded: build and tests passed for ${up_short}."
+            git merge --abort 2>/dev/null || true
+            exit 0
+          fi
+
+          git add -A
+          git commit -m "merge(auto): sync XTLS/Xray-core ${up_short}"
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          echo "Successfully synced XTLS/Xray-core ${up_short} into ${TARGET_BRANCH}."
+
+          open_issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 50 --json number,title \
+            --jq '.[] | select(.title | startswith("Upstream sync failed:")) | .number' || true)
+          if [ -n "$open_issues" ]; then
+            while IFS= read -r num; do
+              [ -n "$num" ] || continue
+              gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
+                --comment "Resolved automatically by syncing XTLS/Xray-core \`${up_short}\`."
+            done <<< "$open_issues"
+          fi
