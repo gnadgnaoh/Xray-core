@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -96,7 +97,7 @@ def call_ai(system_prompt, user_prompt, url, key, models):
     dropped = set()
     last_err = None
     for model in models:
-        for _ in range(3):
+        for attempt in range(4):
             payload = {
                 "model": model,
                 "messages": [
@@ -123,9 +124,17 @@ def call_ai(system_prompt, user_prompt, url, key, models):
                 if e.code == 400 and "reasoning_effort" not in dropped:
                     dropped.add("reasoning_effort")
                     continue
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    wait = 5 * (2 ** attempt)
+                    print(f"  transient HTTP {e.code}, retrying in {wait}s...")
+                    time.sleep(wait)
+                    continue
                 break
             except Exception as e:
                 last_err = f"{model}: {e}"
+                if attempt < 2:
+                    time.sleep(5 * (2 ** attempt))
+                    continue
                 break
     raise RuntimeError(last_err or "all AI models failed")
 
