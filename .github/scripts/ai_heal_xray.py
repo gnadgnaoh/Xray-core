@@ -20,6 +20,7 @@ Exit codes:
 
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -33,10 +34,36 @@ MAX_ROUNDS = int(os.environ.get("AI_MAX_ROUNDS", "3"))
 HTTP_TIMEOUT = int(os.environ.get("AI_HTTP_TIMEOUT", "60"))
 MAX_SECONDS = int(os.environ.get("AI_MAX_SECONDS", "300"))
 EFFORT = os.environ.get("AI_REASONING_EFFORT", "low").strip()
-MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "4096"))
+MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "8192"))
 SNIPPET_CAP = 6000
 BATCH_MAX_HUNKS = 10
 BATCH_MAX_CHARS = 18000
+
+HUNK_SCHEMA = {
+    "name": "hunk_resolutions",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "cannot_fix": {"type": "boolean"},
+            "resolutions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "replacement": {"type": "string"},
+                    },
+                    "required": ["id", "replacement"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["summary", "cannot_fix", "resolutions"],
+        "additionalProperties": False,
+    },
+}
 
 TEST_PKGS = ["./app/dns/...", "./app/router/...", "./app/observatory/...", "./proxy/socks/..."]
 
@@ -161,8 +188,11 @@ def rank_discovered_models(ids, tried):
     ok = [i for i in clean if re.match(r"(gemini|claude)", i) and not skip.search(i) and i not in tried_set]
 
     def rank(i):
+        # Prefer GA stable models (2.5-flash, 2.5-pro, flash-latest) ahead of overloaded preview/4.x clusters.
+        is_ga_preferred = i in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-flash-latest")
+        is_preview = ("preview" in i or "exp" in i)
         nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", i)[:2]] or [0]
-        return (not re.search(r"flash|helium|hydrogen|sonnet", i), ("preview" in i or "exp" in i), -nums[0], i)
+        return (not is_ga_preferred, is_preview, not re.search(r"flash|pro", i), -nums[0], i)
 
     return sorted(ok, key=rank)[:2]
 
@@ -187,7 +217,16 @@ class LLMClient:
         if time.monotonic() - self.start_time >= MAX_SECONDS:
             raise RuntimeError(f"wall-clock deadline ({MAX_SECONDS}s) reached")
 
-    def _ask_once(self, name, messages):
+    def _retry_after(self, err, lo=1.0, hi=20.0):
+        hdrs = getattr(err, "headers", None)
+        if not hdrs:
+            return None
+        val = hdrs.get("Retry-After")
+        if val and str(val).strip().replace(".", "", 1).isdigit():
+            return max(lo, min(hi, float(val)))
+        return None
+
+    def _ask_once(self, name, messages, response_schema=None):
         self.last_http_code = None
         dropped = self.dropped_opts.setdefault(name, set())
         attempt = 0
@@ -196,7 +235,9 @@ class LLMClient:
             payload = {"model": name, "temperature": 0, "messages": messages}
             if MAX_TOKENS > 0 and "max_tokens" not in dropped:
                 payload["max_tokens"] = MAX_TOKENS
-            if "response_format" not in dropped:
+            if response_schema and "json_schema" not in dropped and "response_format" not in dropped:
+                payload["response_format"] = {"type": "json_schema", "json_schema": response_schema}
+            elif "response_format" not in dropped:
                 payload["response_format"] = {"type": "json_object"}
             if EFFORT and "reasoning_effort" not in dropped:
                 payload["reasoning_effort"] = EFFORT
@@ -224,15 +265,18 @@ class LLMClient:
                 pt = int(usage.get("prompt_tokens") or 0)
                 ct = int(usage.get("completion_tokens") or 0)
                 tt = int(usage.get("total_tokens") or (pt + ct))
+                cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
                 self.total_calls += 1
                 self.prompt_tokens += pt
                 self.completion_tokens += ct
                 self.total_tokens += tt
                 elapsed = time.monotonic() - t0
-                log(f"AI fixer: answer of {name} ({elapsed:.1f}s, in={pt}, out={ct}, finish={finish_reason})")
+                cache_note = f", cached={cached}" if cached > 0 else ""
+                log(f"AI fixer: answer of {name} ({elapsed:.1f}s, in={pt}, out={ct}{cache_note}, finish={finish_reason})")
                 obj = extract_json_object(content)
                 if obj is None:
-                    log(f"AI fixer: invalid JSON from {name} (len={len(content)}): {content[:200]!r}")
+                    hint = " [TRUNCATED: raise AI_MAX_TOKENS]" if finish_reason == "length" else ""
+                    log(f"AI fixer: invalid JSON from {name} (len={len(content)}){hint}: {content[:200]!r}")
                     return None
                 return obj
             except Exception as e:  # noqa: BLE001
@@ -250,6 +294,10 @@ class LLMClient:
                         log(f"AI fixer: {name} HTTP 400{snippet}; retrying without reasoning_effort")
                         dropped.add("reasoning_effort")
                         continue
+                    if response_schema and "json_schema" not in dropped:
+                        log(f"AI fixer: {name} HTTP 400{snippet}; falling back to json_object")
+                        dropped.add("json_schema")
+                        continue
                     if MAX_TOKENS > 0 and "max_tokens" not in dropped:
                         log(f"AI fixer: {name} HTTP 400{snippet}; retrying without max_tokens")
                         dropped.add("max_tokens")
@@ -266,18 +314,20 @@ class LLMClient:
                         log(f"AI fixer: {name} quota exhausted (429), skipping{snippet}")
                         return None
                     if attempt == 0:
-                        wait = 10
+                        wait = self._retry_after(e, 5.0, 20.0) or (10.0 + random.uniform(0.5, 3.0))
                     else:
                         self.exhausted_models.add(name)
                         wait = None
                 elif code in (500, 502, 503, 504):
-                    waits = (3, 8, None)
-                    wait = waits[attempt] if attempt < len(waits) else None
+                    if attempt < 2:
+                        wait = self._retry_after(e, 1.0, 20.0) or (2.0 * (2 ** attempt) + random.uniform(0.5, 2.0))
+                    else:
+                        wait = None
                 elif code is None:
-                    wait = 3 if attempt == 0 else None
+                    wait = (2.0 + random.uniform(0.5, 1.5)) if attempt == 0 else None
                 else:
                     wait = None
-                log(f"AI fixer: {name} failed: {e}{snippet}" + (f", retrying in {wait}s" if wait else ""))
+                log(f"AI fixer: {name} failed: {e}{snippet}" + (f", retrying in {wait:.1f}s" if wait else ""))
                 if not wait:
                     return None
                 time.sleep(wait)
@@ -296,10 +346,10 @@ class LLMClient:
             return []
         return rank_discovered_models(ids, self.tried)
 
-    def chat_messages_json(self, messages):
+    def chat_messages_json(self, messages, response_schema=None):
         quota_429_count = 0
         if self.active_model and self.active_model not in self.exhausted_models:
-            ans = self._ask_once(self.active_model, messages)
+            ans = self._ask_once(self.active_model, messages, response_schema=response_schema)
             if ans is not None:
                 return ans
             if self.last_http_code == 429:
@@ -310,7 +360,7 @@ class LLMClient:
         for name in self.tried:
             if name == self.active_model or name in self.exhausted_models:
                 continue
-            ans = self._ask_once(name, messages)
+            ans = self._ask_once(name, messages, response_schema=response_schema)
             if ans is not None:
                 self.active_model = name
                 return ans
@@ -325,7 +375,7 @@ class LLMClient:
             for name in self.discovered:
                 if name == self.active_model or name in self.exhausted_models:
                     continue
-                ans = self._ask_once(name, messages)
+                ans = self._ask_once(name, messages, response_schema=response_schema)
                 if ans is not None:
                     log(f"::warning::AI fixer: configured model failed, {name} answered.")
                     self.active_model = name
@@ -337,11 +387,11 @@ class LLMClient:
 
         raise RuntimeError("all AI models failed")
 
-    def chat_json(self, system_prompt, user_prompt):
+    def chat_json(self, system_prompt, user_prompt, response_schema=None):
         return self.chat_messages_json([
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
-        ])
+        ], response_schema=response_schema)
 
 
 def conflict_files():
@@ -623,7 +673,7 @@ def resolve_all_conflicts_batched(conflicts, client):
             f"## Conflict Hunks (batch {b_idx}/{len(batches)})\n"
             + "\n".join(x[3] for x in batch)
         )
-        res = client.chat_json(SYSTEM_HUNK, prompt)
+        res = client.chat_json(SYSTEM_HUNK, prompt, response_schema=HUNK_SCHEMA)
         if res.get("cannot_fix"):
             raise RuntimeError(f"AI cannot_fix: {res.get('summary', '')}")
         for entry in res.get("resolutions") or []:
