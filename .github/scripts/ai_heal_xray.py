@@ -79,9 +79,12 @@ SYSTEM_FIX = (
     "You are a senior Go engineer maintaining gnadgnaoh/Xray-core (branch huskydg/xhuskydg).\n"
     + HUSKY_CONTEXT
     + "\nFix the reported build/test error using minimal search/replace edits.\n"
-    "Return ONLY valid JSON: "
+    "Return Fix Plan JSON directly whenever the provided snippets are enough:\n"
     '{"summary": "short summary", "cannot_fix": false, "edits": [{"path": "relative/path.go", "search": "exact unique text", "replace": "new text"}]}\n'
-    "Each `search` MUST match exactly once in the target file. Never edit files inside .github/. If unsafe or insufficient context, set cannot_fix=true."
+    "ONLY if essential context is truly missing (e.g., symbol/API definition in another file or upstream diff), you may make ONE `inspect` request before your Fix Plan:\n"
+    '{"thought": "what is missing", "inspect": [{"tool": "read_file", "path": "relative/path.go", "ref": "local|upstream", "start_line": 1, "end_line": 180}]}\n'
+    "Inspect tools: `read_file` (`path,ref,start_line,end_line`), `search_code` (`query,path,ref,limit`), `git_upstream` (`action: diff_file|diff_stat|log,path,limit`).\n"
+    "Each `search` MUST match exactly once in the target file. Never edit files inside .github/. If unsafe, set cannot_fix=true."
 )
 
 
@@ -183,13 +186,9 @@ class LLMClient:
         if time.monotonic() - self.start_time >= MAX_SECONDS:
             raise RuntimeError(f"wall-clock deadline ({MAX_SECONDS}s) reached")
 
-    def _ask_once(self, name, system_prompt, user_prompt):
+    def _ask_once(self, name, messages):
         self.last_http_code = None
         dropped = self.dropped_opts.setdefault(name, set())
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
         attempt = 0
         while True:
             self._check_deadline()
@@ -296,10 +295,10 @@ class LLMClient:
             return []
         return rank_discovered_models(ids, self.tried)
 
-    def chat_json(self, system_prompt, user_prompt):
+    def chat_messages_json(self, messages):
         quota_429_count = 0
         if self.active_model and self.active_model not in self.exhausted_models:
-            ans = self._ask_once(self.active_model, system_prompt, user_prompt)
+            ans = self._ask_once(self.active_model, messages)
             if ans is not None:
                 return ans
             if self.last_http_code == 429:
@@ -310,7 +309,7 @@ class LLMClient:
         for name in self.tried:
             if name == self.active_model or name in self.exhausted_models:
                 continue
-            ans = self._ask_once(name, system_prompt, user_prompt)
+            ans = self._ask_once(name, messages)
             if ans is not None:
                 self.active_model = name
                 return ans
@@ -325,7 +324,7 @@ class LLMClient:
             for name in self.discovered:
                 if name == self.active_model or name in self.exhausted_models:
                     continue
-                ans = self._ask_once(name, system_prompt, user_prompt)
+                ans = self._ask_once(name, messages)
                 if ans is not None:
                     log(f"::warning::AI fixer: configured model failed, {name} answered.")
                     self.active_model = name
@@ -336,6 +335,12 @@ class LLMClient:
                         raise RuntimeError("quota exhausted across multiple models (429)")
 
         raise RuntimeError("all AI models failed")
+
+    def chat_json(self, system_prompt, user_prompt):
+        return self.chat_messages_json([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ])
 
 
 def conflict_files():
@@ -433,6 +438,117 @@ def safe_write(rel_path, content):
     with open(target, "w", encoding="utf-8", newline="\n") as f:
         f.write(content.replace("\r\n", "\n"))
     return True
+
+
+def _safe_rel_path(raw_path):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    rel = raw_path.strip().replace("\\", "/").lstrip("/")
+    norm = os.path.normpath(rel).replace("\\", "/")
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/") or norm == ".git" or norm.startswith(".git/"):
+        return None
+    return norm
+
+
+def tool_read_file(path, ref="local", start_line=1, end_line=180):
+    p = _safe_rel_path(path)
+    if not p:
+        return f"Invalid path: {path}"
+    try:
+        start_line = max(1, int(start_line))
+        end_line = max(start_line, int(end_line))
+    except (TypeError, ValueError):
+        start_line, end_line = 1, 180
+    if end_line - start_line + 1 > 200:
+        end_line = start_line + 199
+    if ref == "local":
+        fp = (ROOT / p).resolve()
+        if not str(fp).startswith(str(ROOT) + os.sep) or not fp.is_file():
+            return f"Local file does not exist: {p}"
+        text = fp.read_text(encoding="utf-8", errors="replace")
+    elif ref == "upstream":
+        r = run(["git", "show", f"upstream/main:{p}"])
+        if r.returncode != 0:
+            return f"File {p} not found in upstream/main"
+        text = r.stdout
+    else:
+        return f"Unsupported ref: {ref}"
+    lines = text.splitlines()
+    total = len(lines)
+    if start_line > total:
+        return f"{p} has only {total} lines."
+    numbered = "\n".join(f"{i:5d} {lines[i - 1]}" for i in range(start_line, min(end_line, total) + 1))
+    return f"[{p} @ {ref}, lines {start_line}-{min(end_line, total)} of {total}]\n{numbered}"[:5000]
+
+
+def tool_search_code(query, path="", ref="local", limit=40):
+    if not isinstance(query, str) or not query:
+        return "query is required."
+    try:
+        limit = max(1, min(int(limit), 80))
+    except (TypeError, ValueError):
+        limit = 40
+    pref = _safe_rel_path(path) if path else ""
+    if path and pref is None:
+        return "Invalid path."
+    if ref == "local":
+        cmd = ["git", "grep", "-n", "-E", "-e", query]
+        if pref:
+            cmd.extend(["--", pref])
+    elif ref == "upstream":
+        cmd = ["git", "grep", "-n", "-E", "-e", query, "upstream/main"]
+        if pref:
+            cmd.extend(["--", pref])
+    else:
+        return f"Unsupported ref: {ref}"
+    r = run(cmd)
+    if r.returncode not in (0, 1):
+        return f"search error: {r.stderr.strip()}"
+    lines = r.stdout.splitlines()
+    if not lines:
+        return "(no matches)"
+    out = "\n".join(lines[:limit])
+    if len(lines) > limit:
+        out += f"\n... ({len(lines) - limit} more matches omitted)"
+    return out[:4000]
+
+
+def tool_git_upstream(action="diff_file", path="", limit=20):
+    try:
+        limit = max(1, min(int(limit), 40))
+    except (TypeError, ValueError):
+        limit = 20
+    pref = _safe_rel_path(path) if path else ""
+    if path and pref is None:
+        return "Invalid path."
+    if action == "diff_stat":
+        cmd = ["git", "diff", "--stat", "HEAD", "upstream/main"]
+        if pref:
+            cmd.extend(["--", pref])
+        return (run(cmd).stdout or "(no diff)")[:5000]
+    if action == "diff_file":
+        if not pref:
+            return "path is required for diff_file."
+        return (run(["git", "diff", "-U3", "HEAD", "upstream/main", "--", pref]).stdout or f"(no diff for {pref})")[:5000]
+    if action == "log":
+        cmd = ["git", "log", "--oneline", f"-n{limit}", "HEAD..upstream/main"]
+        if pref:
+            cmd.extend(["--", pref])
+        return (run(cmd).stdout or "(no commits)")[:4000]
+    return f"Unknown git_upstream action: {action}"
+
+
+def run_inspect(item):
+    if not isinstance(item, dict):
+        return "Malformed inspect item."
+    tool = item.get("tool")
+    if tool == "read_file":
+        return tool_read_file(**{k: item[k] for k in ("path", "ref", "start_line", "end_line") if k in item})
+    if tool == "search_code":
+        return tool_search_code(**{k: item[k] for k in ("query", "path", "ref", "limit") if k in item})
+    if tool == "git_upstream":
+        return tool_git_upstream(**{k: item[k] for k in ("action", "path", "limit") if k in item})
+    return f"Unknown inspect tool: {tool}"
 
 
 def apply_search_replace(rel_path, search, replace):
@@ -579,11 +695,37 @@ def main():
             f"## Relevant Snippets\n{snippets}\n"
         )
         log(f"AI error-fix round {rnd}/{MAX_ROUNDS}: targets={targets[:4]}")
-        try:
-            res = client.chat_json(SYSTEM_FIX, prompt)
-        except Exception as e:  # noqa: BLE001
-            log(f"AI call failed: {e}")
-            return 1
+        messages = [
+            {"role": "system", "content": SYSTEM_FIX},
+            {"role": "user", "content": prompt},
+        ]
+        inspect_used = False
+        res = None
+        while True:
+            try:
+                res = client.chat_messages_json(messages)
+            except Exception as e:  # noqa: BLE001
+                log(f"AI call failed: {e}")
+                return 1
+            if res.get("inspect") and not inspect_used:
+                inspect_used = True
+                thought = str(res.get("thought") or "").replace("\n", " ").strip()
+                if thought:
+                    log(f"  inspect thought: {thought[:200]}")
+                insp_res = []
+                for idx, item in enumerate(res["inspect"][:4], start=1):
+                    t_name = item.get("tool") if isinstance(item, dict) else "invalid"
+                    out = run_inspect(item)
+                    first = (out.splitlines()[0] if out else "(empty)")[:140]
+                    log(f"  inspect[{idx}] {t_name} -> {first}")
+                    insp_res.append(f"### Inspect {idx}: {t_name}\n{out}")
+                messages.append({"role": "assistant", "content": json.dumps(res)})
+                messages.append({
+                    "role": "user",
+                    "content": "\n\n".join(insp_res)[:10000] + "\n\nNow return your Fix Plan JSON.",
+                })
+                continue
+            break
         if res.get("cannot_fix"):
             log(f"AI reported cannot_fix: {res.get('summary', '')}")
             return 1
