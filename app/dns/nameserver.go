@@ -131,6 +131,13 @@ func newServer(dest net.Destination, u *url.URL, dispatcher routing.Dispatcher, 
 			return NewTCPNameServer(u, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
 		case strings.EqualFold(u.Scheme, "tcp+local"): // DNS-over-TCP Local mode
 			return NewTCPLocalNameServer(u, disableCache, serveStale, serveExpiredTTL, clientIP)
+		case strings.EqualFold(u.Scheme, "tls"): // DNS-over-TLS Remote mode
+			if dispatcher == nil {
+				return nil, errors.New("remote DNS server requires a dispatcher")
+			}
+			return NewTLSNameServer(u, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
+		case strings.EqualFold(u.Scheme, "tls+local"): // DNS-over-TLS Local mode
+			return NewTLSLocalNameServer(u, disableCache, serveStale, serveExpiredTTL, clientIP)
 		case strings.EqualFold(u.Scheme, "udp"): // UDP DNS Remote mode
 			if dispatcher == nil {
 				return nil, errors.New("remote DNS server requires a dispatcher")

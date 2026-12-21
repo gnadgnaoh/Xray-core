@@ -65,7 +65,8 @@ HUSKY_CONTEXT = """Preserve all 9 custom Husky patches on top of upstream XTLS/X
 6. bpf2socks flow metadata SOCKS server (proxy/socks/flow*.go).
 7. Dynamic `gateway.local` device addresses (app/dns/gateway_addrs*.go, app/dns/hosts_gateway.go).
 8. `UDPDispatcher.Reset()` method on app/routing/udp.go.
-9. Compatibility with upstream package moves (app/dns/types, app/routing, app/router/session, buf.Link) and removed s.cone."""
+9. Compatibility with upstream package moves (app/dns/types, app/routing, app/router/session, buf.Link) and removed s.cone.
+10. DNS-over-TLS nameserver (tls:// and tls+local:// in app/dns/nameserver_tls.go)."""
 
 SYSTEM_HUNK = (
     "You are a senior Go engineer maintaining gnadgnaoh/Xray-core (branch huskydg/xhuskydg).\n"
