@@ -39,7 +39,7 @@ func TestLookupIPGatewayHost(t *testing.T) {
 
 	check := func(name string, option feature_dns.IPOption, want ...stdnet.IP) {
 		t.Helper()
-		ips, ttl, err := s.LookupIP(name, option)
+		ips, ttl, err := s.LookupIP(context.Background(), name, option)
 		if err != nil {
 			t.Fatalf("%s: unexpected error: %v", name, err)
 		}
@@ -70,16 +70,16 @@ func TestLookupIPGatewayHost(t *testing.T) {
 	check(gatewayHostName, both, stdnet.ParseIP("10.1.2.3"))
 
 	// A family the device does not have is an empty answer, not a wrong address.
-	if _, _, err := s.LookupIP(gatewayHostName, only6); !go_errors.Is(err, feature_dns.ErrEmptyResponse) {
+	if _, _, err := s.LookupIP(context.Background(), gatewayHostName, only6); !go_errors.Is(err, feature_dns.ErrEmptyResponse) {
 		t.Fatalf("IPv6 only on an IPv4 device: err = %v, want ErrEmptyResponse", err)
 	}
 	cur = nil
-	if _, _, err := s.LookupIP(gatewayHostName, both); !go_errors.Is(err, feature_dns.ErrEmptyResponse) {
+	if _, _, err := s.LookupIP(context.Background(), gatewayHostName, both); !go_errors.Is(err, feature_dns.ErrEmptyResponse) {
 		t.Fatalf("no address at all: err = %v, want ErrEmptyResponse", err)
 	}
 
 	curErr = go_errors.New("netlink denied")
-	if _, _, err := s.LookupIP(gatewayHostName, both); err == nil {
+	if _, _, err := s.LookupIP(context.Background(), gatewayHostName, both); err == nil {
 		t.Fatal("expected the listing error to be returned")
 	}
 }
@@ -94,7 +94,7 @@ func TestLookupIPGatewayHostConfigEntryWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newGatewayTestDNS(hosts)
-	ips, _, err := s.LookupIP(gatewayHostName, feature_dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+	ips, _, err := s.LookupIP(context.Background(), gatewayHostName, feature_dns.IPOption{IPv4Enable: true, IPv6Enable: true})
 	if err != nil {
 		t.Fatal(err)
 	}
